@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="365" viewBox="0 0 1080 365" role="img" aria-labelledby="title desc">
+<title id="title">TileScope • Causal attention at 4,096 tokens</title>
+<desc id="desc">A 64 MiB score matrix is replaced by a 256 byte buffer for one worker. Both use 4 MiB of input and output arrays.</desc>
+<defs>
+<pattern id="grid" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="8" height="8" rx="1" fill="#ffad74"/></pattern>
+<pattern id="tile" width="12" height="24" patternUnits="userSpaceOnUse"><rect width="10" height="22" rx="2" fill="#66e2c3"/></pattern>
+</defs>
+<rect width="1080" height="365" fill="#111a22" rx="14"/>
+<g font-family="system-ui, sans-serif" fill="#f3f6f7">
+<text x="41" y="55" font-weight="650" font-size="31">TileScope</text>
+<text x="1035" y="51" text-anchor="end" font-family="monospace" font-size="16" fill="#b3c3cf">CAUSAL  /  4096 × 64  /  FP32  /  1 WORKER</text>
+<path stroke="#354654" d="M42 79H1036M42 294H1036"/>
+<g transform="translate(50 110)">
+<rect width="150" height="150" fill="url(#grid)"/>
+<path d="M0 0H150V150Z" fill="#111a22" opacity=".77"/>
+</g>
+<text x="230" y="143" font-size="20">Dense score matrix</text>
+<text x="226" y="205" font-size="53" font-weight="600" fill="#ffad74">64 MiB</text>
+<text x="230" y="245" font-size="17" fill="#b3c3cf">4,096 × 4,096 floats</text>
+<path d="M470 183h75m-14 -14 14 14-14 14" fill="none" stroke-width="2" stroke="#b3c3cf"/>
+<g transform="translate(600 168)"><rect width="144" height="24" fill="url(#tile)"/><path d="M4 37q0 25 24 25h89q23 0 23-25m-7 8 7-8 7 8" stroke="#66e2c3" stroke-width="2" fill="none"/></g>
+<text x="785" y="143" font-size="20">Reusable score tile</text>
+<text x="781" y="205" font-size="53" font-weight="600" fill="#66e2c3">256 B</text>
+<text x="785" y="245" font-size="17" fill="#b3c3cf">64 floats per worker</text>
+<text x="43" y="338" font-size="18" fill="#b3c3cf">Both paths also store 4 MiB of inputs and output. Diagrams are schematic.</text>
+</g></svg>

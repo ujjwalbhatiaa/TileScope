@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TileScope · Attention on a CPU</title>
+<style>
+*{box-sizing:border-box}body{background:#10161c;color:#f5f4ee;font:16px/1.5 system-ui,sans-serif;margin:0;--muted:#afbfcb;--cool:#66e2c3;--warm:#ffad74}
+main{width:min(1100px,93%);margin:auto;padding:28px 0}
+header,.line,.legend,.nav,.controls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:10px;font-size:21px;font-weight:650;letter-spacing:-.8px}
+i{display:inline-block;width:25px;height:25px;background:repeating-linear-gradient(90deg,var(--cool) 0 6px,transparent 6px 9px);clip-path:polygon(0 0,100% 100%,0 100%)}
+h1{font-size:clamp(35px,5.3vw,64px);margin:38px 0 10px;letter-spacing:-.05em;font-weight:550;line-height:1.07}
+h2{font-size:18px;font-weight:550;margin:0;letter-spacing:-.4px}
+p{margin:0;color:var(--muted)}small,label,.tag,button{font:12px/1.5 ui-monospace,monospace;color:var(--muted)}
+.tag,label{letter-spacing:1px;text-transform:uppercase}strong,.cool{color:var(--cool)}.warm{color:var(--warm)}
+.controls{justify-content:start;margin:26px 0 18px;gap:22px}
+select,button{font-size:14px;color:inherit;border:1px solid #455361;border-radius:6px;background:#18232d;padding:9px 12px;cursor:pointer}
+select{margin-left:6px;color:white}button:hover{color:white;border-color:var(--cool)}
+section{border:1px solid #30404c;background:#162029;border-radius:14px;padding:22px;min-width:0}
+.grid,.stats{display:grid;gap:14px;grid-template-columns:1.25fr 1fr;margin-bottom:14px}
+.stats{grid-template-columns:repeat(3,1fr)}
+.big{font-size:clamp(28px,3vw,40px);letter-spacing:-1.5px;font-weight:550;font-variant-numeric:tabular-nums}
+svg{width:100%;display:block}svg text{font:11px ui-monospace,monospace;fill:#b4c6d3}
+.legend{justify-content:start;font-size:13px;margin:10px 0 0;gap:18px}
+.track{height:10px;background:#27333f;border-radius:2px;margin-top:6px}.track div{height:100%;background:currentColor;border-radius:2px}
+.bar{margin-top:21px;font-size:14px}.bar b{font:14px ui-monospace,monospace}
+small{display:block;margin-top:10px}
+input{width:100%;accent-color:var(--cool);margin:20px 0 12px}
+#tape{height:42px;display:flex;gap:2px;margin:20px 0 8px}
+#tape span{flex:1;border-radius:2px;background:#354552}#tape .done{background:#2e776e}#tape .now{background:var(--cool)}
+summary{cursor:pointer;margin-top:20px;color:var(--cool)}footer{margin:24px 0;font-size:14px;color:var(--muted)}
+@media(max-width:760px){.grid,.stats{grid-template-columns:1fr}.stats section{padding:14px 18px}.controls{gap:12px}section{padding:15px}h1{margin-top:24px}.tag{font-size:11px}select{margin-left:0}label{display:flex;flex-direction:column;gap:4px}}
+</style>
+<main>
+<header><div class="logo"><i></i>TileScope</div><span class="tag">CPU benchmark &nbsp; / &nbsp; FP32 &nbsp; / &nbsp; D = 64</span></header>
+<h1>Attention, one tile at a time.</h1>
+<p>Explore the cost of keeping a full score matrix versus reusing a small buffer for each row.</p>
+<div class="controls">
+<label>Mask <select id="mask"><option value="causal">Causal</option><option value="full">Full</option><option value="local128">Last 128</option></select></label>
+<label>Tokens <select id="n"><option>256</option><option>512</option><option>1024</option><option>2048</option><option selected>4096</option></select></label>
+<label>Tile × workers <select id="plan"><option>16 × 1</option><option selected>64 × 1</option><option>256 × 1</option><option>64 × 4</option></select></label>
+</div>
+<div class="stats" aria-live="polite">
+<section><div class="tag">Score buffer</div><div class="big cool" id="bytes"></div><p id="base"></p></section>
+<section><div class="tag">Median latency</div><div class="big" id="time"></div><p id="ratio"></p></section>
+<section><div class="tag">Max absolute error</div><div class="big" id="err"></div><p>Against dense FP32 output</p></section>
+</div>
+<div class="grid">
+<section><h2>Score storage by context length</h2>
+<div class="legend"><span class="warm">● Dense</span><span class="cool">● Streaming</span><span>Log scale · bytes</span></div>
+<svg viewBox="0 0 492 230" role="img" aria-label="Score buffer size grows quadratically for dense attention and stays flat for a fixed tile and worker count" id="plot"></svg>
+<p id="memory"></p></section>
+<section><h2>Wall time per forward pass</h2>
+<div id="bars"></div>
+<small>Median of 5 trials · one warm-up per configuration</small>
+<details><summary>Show individual timings in ms</summary><small id="raw"></small></details></section>
+</div>
+<section><div class="nav"><h2>Step through the final query row</h2><button id="again">Reset tile</button></div>
+<small id="walk"></small><div id="tape" aria-hidden="true"></div>
+<input type="range" id="step" min="1" value="1" aria-label="Active tile">
+<div class="line"><span id="read"></span><strong id="count"></strong></div>
+<small>Dark green tiles have been reduced. The bright tile holds the current scores. When a larger maximum arrives, rescale both running sums before adding the new tile.</small>
+</section>
+<footer>Recorded CPU trials on seeded synthetic inputs. Buffer sizes come from array dimensions and exclude thread stacks, allocator overhead and runtime state. The row illustration shows the logical order within one worker.</footer>
+</main>
+<script>
+const rows=[{"n": 256, "b": 0, "w": 1, "mask": "causal", "samples": [0.542583, 0.541709, 0.539875, 0.530916, 0.538125], "ms": 0.539875, "error": 0.0, "size": 262144}, {"n": 256, "b": 16, "w": 1, "mask": "causal", "samples": [0.575917, 0.566583, 0.561542, 0.552709, 0.54675], "ms": 0.561542, "error": 1.49012e-07, "size": 64}, {"n": 256, "b": 64, "w": 1, "mask": "causal", "samples": [0.558208, 0.553292, 0.54575, 0.551708, 0.5305], "ms": 0.551708, "error": 1.49012e-07, "size": 256}, {"n": 256, "b": 256, "w": 1, "mask": "causal", "samples": [0.54425, 0.537916, 0.536375, 0.527209, 0.527917], "ms": 0.536375, "error": 1.49012e-07, "size": 1024}, {"n": 256, "b": 64, "w": 4, "mask": "causal", "samples": [0.170834, 0.171166, 0.172833, 0.168708, 0.2635], "ms": 0.171166, "error": 1.49012e-07, "size": 1024}, {"n": 512, "b": 0, "w": 1, "mask": "causal", "samples": [1.92338, 1.90483, 2.05504, 2.02075, 2.06621], "ms": 2.02075, "error": 0.0, "size": 1048576}, {"n": 512, "b": 16, "w": 1, "mask": "causal", "samples": [2.03321, 2.07058, 2.155, 2.15296, 2.12208], "ms": 2.12208, "error": 1.78814e-07, "size": 64}, {"n": 512, "b": 64, "w": 1, "mask": "causal", "samples": [1.982, 1.9825, 2.09754, 2.10375, 2.01258], "ms": 2.01258, "error": 1.49012e-07, "size": 256}, {"n": 512, "b": 256, "w": 1, "mask": "causal", "samples": [2.03054, 1.9675, 2.03158, 2.069, 2.01875], "ms": 2.03054, "error": 1.49012e-07, "size": 1024}, {"n": 512, "b": 64, "w": 4, "mask": "causal", "samples": [0.626708, 0.632292, 0.603333, 0.629375, 0.640125], "ms": 0.629375, "error": 1.49012e-07, "size": 1024}, {"n": 1024, "b": 0, "w": 1, "mask": "causal", "samples": [8.27142, 8.17742, 8.71983, 8.91042, 9.23137], "ms": 8.71983, "error": 0.0, "size": 4194304}, {"n": 1024, "b": 16, "w": 1, "mask": "causal", "samples": [8.30583, 8.32817, 9.89912, 9.04875, 9.18258], "ms": 9.04875, "error": 1.3411e-07, "size": 64}, {"n": 1024, "b": 64, "w": 1, "mask": "causal", "samples": [8.31058, 8.30317, 9.18913, 8.90996, 8.99404], "ms": 8.90996, "error": 1.3411e-07, "size": 256}, {"n": 1024, "b": 256, "w": 1, "mask": "causal", "samples": [8.10362, 8.43392, 8.77817, 8.74942, 8.92079], "ms": 8.74942, "error": 1.3411e-07, "size": 1024}, {"n": 1024, "b": 64, "w": 4, "mask": "causal", "samples": [2.293, 2.28412, 2.93646, 3.07483, 2.81167], "ms": 2.81167, "error": 1.3411e-07, "size": 1024}, {"n": 2048, "b": 0, "w": 1, "mask": "causal", "samples": [36.728, 37.5245, 53.4365, 40.3145, 34.7158], "ms": 37.5245, "error": 0.0, "size": 16777216}, {"n": 2048, "b": 16, "w": 1, "mask": "causal", "samples": [37.9255, 37.465, 48.8567, 37.6957, 35.1294], "ms": 37.6957, "error": 2.16067e-07, "size": 64}, {"n": 2048, "b": 64, "w": 1, "mask": "causal", "samples": [35.4611, 35.8134, 40.8923, 34.499, 33.7835], "ms": 35.4611, "error": 1.93715e-07, "size": 256}, {"n": 2048, "b": 256, "w": 1, "mask": "causal", "samples": [37.2733, 35.5385, 37.8957, 33.8833, 33.336], "ms": 35.5385, "error": 1.93715e-07, "size": 1024}, {"n": 2048, "b": 64, "w": 4, "mask": "causal", "samples": [11.752, 11.7042, 39.0702, 14.1256, 9.32104], "ms": 11.752, "error": 1.93715e-07, "size": 1024}, {"n": 4096, "b": 0, "w": 1, "mask": "causal", "samples": [140.849, 138.29, 137.679, 137.314, 136.437], "ms": 137.679, "error": 0.0, "size": 67108864}, {"n": 4096, "b": 16, "w": 1, "mask": "causal", "samples": [136.101, 136.154, 136.155, 135.558, 135.731], "ms": 136.101, "error": 1.86265e-07, "size": 64}, {"n": 4096, "b": 64, "w": 1, "mask": "causal", "samples": [133.368, 134.55, 133.824, 133.053, 133.285], "ms": 133.368, "error": 1.78814e-07, "size": 256}, {"n": 4096, "b": 256, "w": 1, "mask": "causal", "samples": [235.194, 140.224, 133.392, 132.639, 132.705], "ms": 133.392, "error": 1.86265e-07, "size": 1024}, {"n": 4096, "b": 64, "w": 4, "mask": "causal", "samples": [61.4327, 36.7871, 37.0253, 37.556, 37.1423], "ms": 37.1423, "error": 1.78814e-07, "size": 1024}, {"n": 256, "b": 0, "w": 1, "mask": "full", "samples": [1.28029, 1.22904, 1.16342, 1.15679, 1.12921], "ms": 1.16342, "error": 0.0, "size": 262144}, {"n": 256, "b": 16, "w": 1, "mask": "full", "samples": [1.32875, 1.27683, 1.21225, 1.17392, 1.14225], "ms": 1.21225, "error": 1.78814e-07, "size": 64}, {"n": 256, "b": 64, "w": 1, "mask": "full", "samples": [1.29808, 1.30363, 1.19021, 1.14671, 1.11146], "ms": 1.19021, "error": 1.78814e-07, "size": 256}, {"n": 256, "b": 256, "w": 1, "mask": "full", "samples": [1.26808, 1.2245, 1.16425, 1.11404, 1.08021], "ms": 1.16425, "error": 1.3411e-07, "size": 1024}, {"n": 256, "b": 64, "w": 4, "mask": "full", "samples": [0.37025, 0.34425, 0.338875, 0.337291, 0.313792], "ms": 0.338875, "error": 1.78814e-07, "size": 1024}, {"n": 512, "b": 0, "w": 1, "mask": "full", "samples": [4.12338, 3.98017, 3.87296, 3.95071, 4.09179], "ms": 3.98017, "error": 0.0, "size": 1048576}, {"n": 512, "b": 16, "w": 1, "mask": "full", "samples": [4.16846, 4.15862, 4.04271, 4.2125, 4.24783], "ms": 4.16846, "error": 1.49012e-07, "size": 64}, {"n": 512, "b": 64, "w": 1, "mask": "full", "samples": [4.17158, 4.06067, 4.16621, 4.17625, 4.20787], "ms": 4.17158, "error": 1.52737e-07, "size": 256}, {"n": 512, "b": 256, "w": 1, "mask": "full", "samples": [4.11392, 4.11217, 4.13283, 3.89483, 4.00358], "ms": 4.11217, "error": 1.3411e-07, "size": 1024}, {"n": 512, "b": 64, "w": 4, "mask": "full", "samples": [1.14108, 1.15042, 1.14175, 1.15217, 1.15621], "ms": 1.15042, "error": 1.52737e-07, "size": 1024}, {"n": 1024, "b": 0, "w": 1, "mask": "full", "samples": [16.8492, 16.737, 16.5446, 16.9169, 16.6252], "ms": 16.737, "error": 0.0, "size": 4194304}, {"n": 1024, "b": 16, "w": 1, "mask": "full", "samples": [16.6425, 17.0807, 16.6537, 17.2543, 16.87], "ms": 16.87, "error": 1.19209e-07, "size": 64}, {"n": 1024, "b": 64, "w": 1, "mask": "full", "samples": [16.4787, 16.4244, 16.7256, 18.2748, 16.4238], "ms": 16.4787, "error": 1.15484e-07, "size": 256}, {"n": 1024, "b": 256, "w": 1, "mask": "full", "samples": [16.1624, 16.277, 16.7522, 16.6403, 16.79], "ms": 16.6403, "error": 1.00583e-07, "size": 1024}, {"n": 1024, "b": 64, "w": 4, "mask": "full", "samples": [4.90979, 4.78708, 4.47375, 4.48583, 4.57392], "ms": 4.57392, "error": 1.15484e-07, "size": 1024}, {"n": 2048, "b": 0, "w": 1, "mask": "full", "samples": [69.3051, 68.8356, 68.3388, 68.9933, 68.1151], "ms": 68.8356, "error": 0.0, "size": 16777216}, {"n": 2048, "b": 16, "w": 1, "mask": "full", "samples": [69.5364, 69.5198, 69.487, 69.9416, 74.413], "ms": 69.5364, "error": 1.9744e-07, "size": 64}, {"n": 2048, "b": 64, "w": 1, "mask": "full", "samples": [66.334, 66.7067, 66.9357, 66.8694, 70.5409], "ms": 66.8694, "error": 1.8999e-07, "size": 256}, {"n": 2048, "b": 256, "w": 1, "mask": "full", "samples": [66.4071, 66.3598, 66.3576, 66.4551, 69.652], "ms": 66.4071, "error": 1.8999e-07, "size": 1024}, {"n": 2048, "b": 64, "w": 4, "mask": "full", "samples": [18.4193, 19.5075, 18.7959, 19.5059, 18.4152], "ms": 18.7959, "error": 1.8999e-07, "size": 1024}, {"n": 4096, "b": 0, "w": 1, "mask": "full", "samples": [280.192, 276.97, 274.766, 277.217, 293.086], "ms": 277.217, "error": 0.0, "size": 67108864}, {"n": 4096, "b": 16, "w": 1, "mask": "full", "samples": [277.474, 270.526, 271.425, 272.321, 284.203], "ms": 272.321, "error": 1.80677e-07, "size": 64}, {"n": 4096, "b": 64, "w": 1, "mask": "full", "samples": [268.509, 268.491, 268.173, 267.775, 267.744], "ms": 268.173, "error": 1.78814e-07, "size": 256}, {"n": 4096, "b": 256, "w": 1, "mask": "full", "samples": [265.912, 266.816, 266.685, 271.894, 269.765], "ms": 266.816, "error": 1.75089e-07, "size": 1024}, {"n": 4096, "b": 64, "w": 4, "mask": "full", "samples": [73.7983, 74.3229, 75.7987, 74.5775, 73.5566], "ms": 74.3229, "error": 1.78814e-07, "size": 1024}, {"n": 256, "b": 0, "w": 1, "mask": "local128", "samples": [0.409208, 0.410875, 0.411541, 0.406292, 0.39525], "ms": 0.409208, "error": 0.0, "size": 262144}, {"n": 256, "b": 16, "w": 1, "mask": "local128", "samples": [0.42875, 0.419667, 0.415458, 0.418458, 0.415], "ms": 0.418458, "error": 1.49012e-07, "size": 64}, {"n": 256, "b": 64, "w": 1, "mask": "local128", "samples": [0.398875, 0.403625, 0.404542, 0.4025, 0.403584], "ms": 0.403584, "error": 1.49012e-07, "size": 256}, {"n": 256, "b": 256, "w": 1, "mask": "local128", "samples": [0.393458, 0.393375, 0.393, 0.392958, 0.393], "ms": 0.393, "error": 1.49012e-07, "size": 1024}, {"n": 256, "b": 64, "w": 4, "mask": "local128", "samples": [0.139542, 0.14025, 0.13675, 0.135333, 0.133166], "ms": 0.13675, "error": 1.49012e-07, "size": 1024}, {"n": 512, "b": 0, "w": 1, "mask": "local128", "samples": [0.924083, 0.920208, 0.922, 0.921542, 0.984], "ms": 0.922, "error": 0.0, "size": 1048576}, {"n": 512, "b": 16, "w": 1, "mask": "local128", "samples": [0.976583, 0.96425, 0.962708, 0.9675, 0.993292], "ms": 0.9675, "error": 1.78814e-07, "size": 64}, {"n": 512, "b": 64, "w": 1, "mask": "local128", "samples": [0.9375, 0.932667, 0.935833, 0.934833, 0.933334], "ms": 0.934833, "error": 1.19209e-07, "size": 256}, {"n": 512, "b": 256, "w": 1, "mask": "local128", "samples": [0.909917, 0.921959, 0.91475, 0.921125, 0.915417], "ms": 0.915417, "error": 1.19209e-07, "size": 1024}, {"n": 512, "b": 64, "w": 4, "mask": "local128", "samples": [0.274375, 0.271834, 0.266417, 0.273375, 0.274709], "ms": 0.273375, "error": 1.19209e-07, "size": 1024}, {"n": 1024, "b": 0, "w": 1, "mask": "local128", "samples": [1.98492, 1.97346, 1.97887, 1.978, 1.97483], "ms": 1.978, "error": 0.0, "size": 4194304}, {"n": 1024, "b": 16, "w": 1, "mask": "local128", "samples": [2.08025, 2.06642, 2.05463, 2.07192, 2.05863], "ms": 2.06642, "error": 2.23517e-07, "size": 64}, {"n": 1024, "b": 64, "w": 1, "mask": "local128", "samples": [1.98254, 1.99571, 2.00917, 1.98758, 1.99296], "ms": 1.99296, "error": 1.78814e-07, "size": 256}, {"n": 1024, "b": 256, "w": 1, "mask": "local128", "samples": [1.942, 1.95892, 2.03958, 1.96687, 1.95858], "ms": 1.95892, "error": 1.63913e-07, "size": 1024}, {"n": 1024, "b": 64, "w": 4, "mask": "local128", "samples": [0.552042, 0.547292, 0.549709, 0.540292, 0.55175], "ms": 0.549709, "error": 1.78814e-07, "size": 1024}, {"n": 2048, "b": 0, "w": 1, "mask": "local128", "samples": [4.34488, 4.16662, 4.148, 4.16779, 4.21308], "ms": 4.16779, "error": 0.0, "size": 16777216}, {"n": 2048, "b": 16, "w": 1, "mask": "local128", "samples": [4.31625, 4.33763, 4.44596, 4.34892, 4.34971], "ms": 4.34892, "error": 2.23517e-07, "size": 64}, {"n": 2048, "b": 64, "w": 1, "mask": "local128", "samples": [4.10917, 4.10767, 4.1045, 4.22987, 4.23137], "ms": 4.10917, "error": 1.49012e-07, "size": 256}, {"n": 2048, "b": 256, "w": 1, "mask": "local128", "samples": [4.0105, 4.02521, 4.0145, 4.03283, 4.02054], "ms": 4.02054, "error": 1.49012e-07, "size": 1024}, {"n": 2048, "b": 64, "w": 4, "mask": "local128", "samples": [1.09433, 1.10763, 1.09379, 1.10379, 1.09917], "ms": 1.09917, "error": 1.49012e-07, "size": 1024}, {"n": 4096, "b": 0, "w": 1, "mask": "local128", "samples": [9.09729, 9.02442, 8.9025, 9.02017, 8.89492], "ms": 9.02017, "error": 0.0, "size": 67108864}, {"n": 4096, "b": 16, "w": 1, "mask": "local128", "samples": [8.76392, 8.66792, 8.68729, 8.72312, 8.66675], "ms": 8.68729, "error": 1.63913e-07, "size": 64}, {"n": 4096, "b": 64, "w": 1, "mask": "local128", "samples": [8.34225, 8.30225, 8.28996, 8.29321, 8.31908], "ms": 8.30225, "error": 1.63913e-07, "size": 256}, {"n": 4096, "b": 256, "w": 1, "mask": "local128", "samples": [8.27317, 8.24821, 8.50867, 8.24325, 8.24271], "ms": 8.24821, "error": 1.63913e-07, "size": 1024}, {"n": 4096, "b": 64, "w": 4, "mask": "local128", "samples": [2.196, 2.18742, 2.20283, 2.43496, 2.19525], "ms": 2.196, "error": 1.63913e-07, "size": 1024}];
+const el=id=>document.getElementById(id);
+const fmt=b=>b>=1048576?(b/1048576)+' MiB':b>=1024?(b/1024)+' KiB':b+' B';
+let active;
+function graph(data, n) {
+  const x=k=>85+k*94, y=b=>190-(Math.log2(b)-6)*8;
+  let svg='<rect x="'+(x(Math.log2(n/256))-18)+'" y="18" width="36" height="184" fill="#283644" rx="6"/>';
+  for (let p=6;p<=26;p+=4) {
+    const yy=y(2**p);
+    svg+='<path d="M65 '+yy+'H480" stroke="#354654"/><text x="55" y="'+(yy+4)+'" text-anchor="end">'+fmt(2**p)+'</text>';
+  }
+  for (const b of [0,active.b]) {
+    const color=b?'#66e2c3':'#ffad74';
+    const points=data.filter(r=>r.b===b).sort((a,c)=>a.n-c.n);
+    svg+='<polyline fill="none" stroke="'+color+'" stroke-width="2.5" points="'+points.map((r,i)=>x(i)+','+y(r.size)).join(' ')+'"/>';
+    points.forEach((r,i)=>{
+      svg+='<circle cx="'+x(i)+'" cy="'+y(r.size)+'" r="'+(r.n===n?6:3.5)+'" fill="'+color+'"><title>'+r.n+' tokens · '+fmt(r.size)+'</title></circle>';
+      if(!b) svg+='<text x="'+x(i)+'" y="222" text-anchor="middle">'+r.n+'</text>';
+    });
+  }
+  el('plot').innerHTML=svg;
+}
+function walk(){
+  const {n,b,mask}=active, visible=mask==='local128'?128:n;
+  const total=Math.ceil(visible/b), step=el('step');
+  step.max=total;
+  const i=+step.value, offset=n-visible+(i-1)*b, end=Math.min(n,offset+b);
+  el('tape').innerHTML=Array.from({length:total},(_,j)=>'<span class="'+(j<i-1?'done':j===i-1?'now':'')+'"></span>').join('');
+  el('walk').textContent='Query '+(n-1)+' · '+visible+' visible keys · zero-based indices';
+  el('read').textContent='Reading keys '+offset+'–'+(end-1)+' · '+fmt((end-offset)*4)+' in use';
+  el('count').textContent='Tile '+i+' / '+total;
+}
+function draw(){
+  const [b,w]=el('plan').value.split(' × ').map(Number), n=+el('n').value;
+  const data=rows.filter(r=>r.mask===el('mask').value);
+  const base=data.find(r=>r.n===n&&!r.b);
+  active=data.find(r=>r.n===n&&r.b===b&&r.w===w);
+  el('bytes').textContent=fmt(active.size);
+  el('base').textContent='Dense uses '+fmt(base.size);
+  el('time').textContent=active.ms.toFixed(2)+' ms';
+  el('ratio').textContent=(base.ms/active.ms).toFixed(2)+'× dense throughput';
+  el('err').textContent=active.error.toExponential(2);
+  el('memory').textContent='Both also use '+fmt(4*4*n*64)+' for Q, K, V and output combined.';
+  graph(data.filter(r=>!r.b||(r.b===b&&r.w===w)),n);
+  const series=data.filter(r=>r.n===n), max=Math.max(...series.map(r=>r.ms));
+  const name=r=>r.b?r.b+' × '+r.w+' worker'+(r.w>1?'s':''):'Dense · 1 worker';
+  el('bars').innerHTML=series.map(r=>'<div class="bar '+(!r.b?'warm':r===active?'cool':'')+'"><div class="line">'+name(r)+'<b>'+r.ms.toFixed(2)+' ms</b></div><div class="track"><div style="width:'+100*r.ms/max+'%"></div></div></div>').join('');
+  el('raw').innerHTML=series.map(r=>name(r)+'<br>'+r.samples.join(' · ')).join('<br>');
+  el('step').value=1;walk();
+}
+document.querySelectorAll('select').forEach(s=>s.onchange=draw);
+el('step').oninput=walk;
+el('again').onclick=()=>{el('step').value=1;walk()};
+draw();
+</script>
+</html>

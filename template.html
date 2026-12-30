@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TileScope · Attention on a CPU</title>
+<style>
+*{box-sizing:border-box}body{background:#10161c;color:#f5f4ee;font:16px/1.5 system-ui,sans-serif;margin:0;--muted:#afbfcb;--cool:#66e2c3;--warm:#ffad74}
+main{width:min(1100px,93%);margin:auto;padding:28px 0}
+header,.line,.legend,.nav,.controls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:10px;font-size:21px;font-weight:650;letter-spacing:-.8px}
+i{display:inline-block;width:25px;height:25px;background:repeating-linear-gradient(90deg,var(--cool) 0 6px,transparent 6px 9px);clip-path:polygon(0 0,100% 100%,0 100%)}
+h1{font-size:clamp(35px,5.3vw,64px);margin:38px 0 10px;letter-spacing:-.05em;font-weight:550;line-height:1.07}
+h2{font-size:18px;font-weight:550;margin:0;letter-spacing:-.4px}
+p{margin:0;color:var(--muted)}small,label,.tag,button{font:12px/1.5 ui-monospace,monospace;color:var(--muted)}
+.tag,label{letter-spacing:1px;text-transform:uppercase}strong,.cool{color:var(--cool)}.warm{color:var(--warm)}
+.controls{justify-content:start;margin:26px 0 18px;gap:22px}
+select,button{font-size:14px;color:inherit;border:1px solid #455361;border-radius:6px;background:#18232d;padding:9px 12px;cursor:pointer}
+select{margin-left:6px;color:white}button:hover{color:white;border-color:var(--cool)}
+section{border:1px solid #30404c;background:#162029;border-radius:14px;padding:22px;min-width:0}
+.grid,.stats{display:grid;gap:14px;grid-template-columns:1.25fr 1fr;margin-bottom:14px}
+.stats{grid-template-columns:repeat(3,1fr)}
+.big{font-size:clamp(28px,3vw,40px);letter-spacing:-1.5px;font-weight:550;font-variant-numeric:tabular-nums}
+svg{width:100%;display:block}svg text{font:11px ui-monospace,monospace;fill:#b4c6d3}
+.legend{justify-content:start;font-size:13px;margin:10px 0 0;gap:18px}
+.track{height:10px;background:#27333f;border-radius:2px;margin-top:6px}.track div{height:100%;background:currentColor;border-radius:2px}
+.bar{margin-top:21px;font-size:14px}.bar b{font:14px ui-monospace,monospace}
+small{display:block;margin-top:10px}
+input{width:100%;accent-color:var(--cool);margin:20px 0 12px}
+#tape{height:42px;display:flex;gap:2px;margin:20px 0 8px}
+#tape span{flex:1;border-radius:2px;background:#354552}#tape .done{background:#2e776e}#tape .now{background:var(--cool)}
+summary{cursor:pointer;margin-top:20px;color:var(--cool)}footer{margin:24px 0;font-size:14px;color:var(--muted)}
+@media(max-width:760px){.grid,.stats{grid-template-columns:1fr}.stats section{padding:14px 18px}.controls{gap:12px}section{padding:15px}h1{margin-top:24px}.tag{font-size:11px}select{margin-left:0}label{display:flex;flex-direction:column;gap:4px}}
+</style>
+<main>
+<header><div class="logo"><i></i>TileScope</div><span class="tag">CPU benchmark &nbsp; / &nbsp; FP32 &nbsp; / &nbsp; D = 64</span></header>
+<h1>Attention, one tile at a time.</h1>
+<p>Explore the cost of keeping a full score matrix versus reusing a small buffer for each row.</p>
+<div class="controls">
+<label>Mask <select id="mask"><option value="causal">Causal</option><option value="full">Full</option><option value="local128">Last 128</option></select></label>
+<label>Tokens <select id="n"><option>256</option><option>512</option><option>1024</option><option>2048</option><option selected>4096</option></select></label>
+<label>Tile × workers <select id="plan"><option>16 × 1</option><option selected>64 × 1</option><option>256 × 1</option><option>64 × 4</option></select></label>
+</div>
+<div class="stats" aria-live="polite">
+<section><div class="tag">Score buffer</div><div class="big cool" id="bytes"></div><p id="base"></p></section>
+<section><div class="tag">Median latency</div><div class="big" id="time"></div><p id="ratio"></p></section>
+<section><div class="tag">Max absolute error</div><div class="big" id="err"></div><p>Against dense FP32 output</p></section>
+</div>
+<div class="grid">
+<section><h2>Score storage by context length</h2>
+<div class="legend"><span class="warm">● Dense</span><span class="cool">● Streaming</span><span>Log scale · bytes</span></div>
+<svg viewBox="0 0 492 230" role="img" aria-label="Score buffer size grows quadratically for dense attention and stays flat for a fixed tile and worker count" id="plot"></svg>
+<p id="memory"></p></section>
+<section><h2>Wall time per forward pass</h2>
+<div id="bars"></div>
+<small>Median of 5 trials · one warm-up per configuration</small>
+<details><summary>Show individual timings in ms</summary><small id="raw"></small></details></section>
+</div>
+<section><div class="nav"><h2>Step through the final query row</h2><button id="again">Reset tile</button></div>
+<small id="walk"></small><div id="tape" aria-hidden="true"></div>
+<input type="range" id="step" min="1" value="1" aria-label="Active tile">
+<div class="line"><span id="read"></span><strong id="count"></strong></div>
+<small>Dark green tiles have been reduced. The bright tile holds the current scores. When a larger maximum arrives, rescale both running sums before adding the new tile.</small>
+</section>
+<footer>Recorded CPU trials on seeded synthetic inputs. Buffer sizes come from array dimensions and exclude thread stacks, allocator overhead and runtime state. The row illustration shows the logical order within one worker.</footer>
+</main>
+<script>
+const rows=/*GRID*/[];
+const el=id=>document.getElementById(id);
+const fmt=b=>b>=1048576?(b/1048576)+' MiB':b>=1024?(b/1024)+' KiB':b+' B';
+let active;
+function graph(data, n) {
+  const x=k=>85+k*94, y=b=>190-(Math.log2(b)-6)*8;
+  let svg='<rect x="'+(x(Math.log2(n/256))-18)+'" y="18" width="36" height="184" fill="#283644" rx="6"/>';
+  for (let p=6;p<=26;p+=4) {
+    const yy=y(2**p);
+    svg+='<path d="M65 '+yy+'H480" stroke="#354654"/><text x="55" y="'+(yy+4)+'" text-anchor="end">'+fmt(2**p)+'</text>';
+  }
+  for (const b of [0,active.b]) {
+    const color=b?'#66e2c3':'#ffad74';
+    const points=data.filter(r=>r.b===b).sort((a,c)=>a.n-c.n);
+    svg+='<polyline fill="none" stroke="'+color+'" stroke-width="2.5" points="'+points.map((r,i)=>x(i)+','+y(r.size)).join(' ')+'"/>';
+    points.forEach((r,i)=>{
+      svg+='<circle cx="'+x(i)+'" cy="'+y(r.size)+'" r="'+(r.n===n?6:3.5)+'" fill="'+color+'"><title>'+r.n+' tokens · '+fmt(r.size)+'</title></circle>';
+      if(!b) svg+='<text x="'+x(i)+'" y="222" text-anchor="middle">'+r.n+'</text>';
+    });
+  }
+  el('plot').innerHTML=svg;
+}
+function walk(){
+  const {n,b,mask}=active, visible=mask==='local128'?128:n;
+  const total=Math.ceil(visible/b), step=el('step');
+  step.max=total;
+  const i=+step.value, offset=n-visible+(i-1)*b, end=Math.min(n,offset+b);
+  el('tape').innerHTML=Array.from({length:total},(_,j)=>'<span class="'+(j<i-1?'done':j===i-1?'now':'')+'"></span>').join('');
+  el('walk').textContent='Query '+(n-1)+' · '+visible+' visible keys · zero-based indices';
+  el('read').textContent='Reading keys '+offset+'–'+(end-1)+' · '+fmt((end-offset)*4)+' in use';
+  el('count').textContent='Tile '+i+' / '+total;
+}
+function draw(){
+  const [b,w]=el('plan').value.split(' × ').map(Number), n=+el('n').value;
+  const data=rows.filter(r=>r.mask===el('mask').value);
+  const base=data.find(r=>r.n===n&&!r.b);
+  active=data.find(r=>r.n===n&&r.b===b&&r.w===w);
+  el('bytes').textContent=fmt(active.size);
+  el('base').textContent='Dense uses '+fmt(base.size);
+  el('time').textContent=active.ms.toFixed(2)+' ms';
+  el('ratio').textContent=(base.ms/active.ms).toFixed(2)+'× dense throughput';
+  el('err').textContent=active.error.toExponential(2);
+  el('memory').textContent='Both also use '+fmt(4*4*n*64)+' for Q, K, V and output combined.';
+  graph(data.filter(r=>!r.b||(r.b===b&&r.w===w)),n);
+  const series=data.filter(r=>r.n===n), max=Math.max(...series.map(r=>r.ms));
+  const name=r=>r.b?r.b+' × '+r.w+' worker'+(r.w>1?'s':''):'Dense · 1 worker';
+  el('bars').innerHTML=series.map(r=>'<div class="bar '+(!r.b?'warm':r===active?'cool':'')+'"><div class="line">'+name(r)+'<b>'+r.ms.toFixed(2)+' ms</b></div><div class="track"><div style="width:'+100*r.ms/max+'%"></div></div></div>').join('');
+  el('raw').innerHTML=series.map(r=>name(r)+'<br>'+r.samples.join(' · ')).join('<br>');
+  el('step').value=1;walk();
+}
+document.querySelectorAll('select').forEach(s=>s.onchange=draw);
+el('step').oninput=walk;
+el('again').onclick=()=>{el('step').value=1;walk()};
+draw();
+</script>
+</html>
